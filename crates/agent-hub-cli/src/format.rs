@@ -456,7 +456,7 @@ pub fn render_sessions_table(
     const W_CWD: usize = 22;
     const W_MODEL: usize = 14;
     const W_BRANCH: usize = 14;
-    const W_USAGE: usize = 9;
+    const W_USAGE: usize = 11;
     const W_PID: usize = 7;
     const W_UPDATED: usize = 8;
 
@@ -798,5 +798,54 @@ mod tests {
         assert!(rendered.contains("sk-****9876"));
         assert!(!rendered.contains("sk-super-secret-value-9876"));
         assert!(rendered.contains("20s"));
+    }
+
+    #[test]
+    fn render_sessions_table_usage_column_fits_large_token_counts_without_truncation() {
+        let now = DateTime::parse_from_rfc3339("2026-12-23T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let sessions = vec![
+            WorkingSession {
+                id: "s1".to_string(),
+                agent_id: AGENT_CODEX.to_string(),
+                agent_name: "Codex".to_string(),
+                title: "Large k tokens".to_string(),
+                preview: None,
+                status: SessionStatus::Running,
+                cwd: Some("/repo".to_string()),
+                model: Some("gpt-5".to_string()),
+                git_branch: Some("main".to_string()),
+                tokens_used: Some(485_000),
+                step_count: Some(12),
+                pid: Some(1234),
+                updated_at: "2026-12-23T09:59:00Z".to_string(),
+                created_at: None,
+                can_stop: true,
+            },
+            WorkingSession {
+                id: "s2".to_string(),
+                agent_id: AGENT_ANTIGRAVITY.to_string(),
+                agent_name: "Antigravity".to_string(),
+                title: "Large M tokens".to_string(),
+                preview: None,
+                status: SessionStatus::Idle,
+                cwd: Some("/repo".to_string()),
+                model: None,
+                git_branch: None,
+                tokens_used: Some(123_400_000),
+                step_count: Some(40),
+                pid: None,
+                updated_at: "2026-12-23T09:50:00Z".to_string(),
+                created_at: None,
+                can_stop: false,
+            },
+        ];
+
+        let plain = Style::resolve(false, false, false);
+        let rendered = render_sessions_table(&sessions, plain, now);
+        assert!(rendered.contains("485.0k tok"));
+        assert!(rendered.contains("123.4M tok"));
+        assert!(!rendered.contains('…'));
     }
 }

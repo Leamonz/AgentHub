@@ -31,7 +31,7 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Show quota, balance, and activity summary for all providers.
-    Status,
+    Status(StatusArgs),
 
     /// List local working sessions across coding agents.
     Sessions(SessionsArgs),
@@ -41,6 +41,30 @@ pub enum Command {
 
     /// Inspect or update persistent Agent Hub configuration.
     Config(ConfigArgs),
+}
+
+#[derive(Debug, Args, Clone, Default)]
+pub struct StatusArgs {
+    /// Filter status summary to a single agent provider.
+    #[arg(long, value_enum)]
+    pub agent: Option<StatusAgentFilter>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum StatusAgentFilter {
+    Codex,
+    Antigravity,
+    Deepseek,
+}
+
+impl StatusAgentFilter {
+    pub fn as_agent_id(self) -> &'static str {
+        match self {
+            StatusAgentFilter::Codex => agent_hub_core::models::AGENT_CODEX,
+            StatusAgentFilter::Antigravity => agent_hub_core::models::AGENT_ANTIGRAVITY,
+            StatusAgentFilter::Deepseek => agent_hub_core::models::AGENT_DEEPSEEK,
+        }
+    }
 }
 
 #[derive(Debug, Args, Clone)]
@@ -167,7 +191,10 @@ mod tests {
         let before =
             Cli::try_parse_from(["agent-hub-cli", "--json", "--no-color", "--force", "status"])
                 .unwrap();
-        assert!(matches!(before.command, Some(Command::Status)));
+        assert!(matches!(
+            before.command,
+            Some(Command::Status(StatusArgs { agent: None }))
+        ));
         assert!(before.json);
         assert!(before.no_color);
         assert!(before.force);
@@ -175,14 +202,20 @@ mod tests {
         let after =
             Cli::try_parse_from(["agent-hub-cli", "status", "--json", "--no-color", "--force"])
                 .unwrap();
-        assert!(matches!(after.command, Some(Command::Status)));
+        assert!(matches!(
+            after.command,
+            Some(Command::Status(StatusArgs { agent: None }))
+        ));
         assert!(after.json);
         assert!(after.no_color);
         assert!(after.force);
 
         let watch_before = Cli::try_parse_from(["agent-hub-cli", "--watch=10", "status"]).unwrap();
         assert_eq!(watch_before.watch, Some(Some(10)));
-        assert!(matches!(watch_before.command, Some(Command::Status)));
+        assert!(matches!(
+            watch_before.command,
+            Some(Command::Status(StatusArgs { agent: None }))
+        ));
 
         let watch_after_space =
             Cli::try_parse_from(["agent-hub-cli", "status", "--watch", "10"]).unwrap();
@@ -190,6 +223,39 @@ mod tests {
 
         let watch_after_bare = Cli::try_parse_from(["agent-hub-cli", "status", "--watch"]).unwrap();
         assert_eq!(watch_after_bare.watch, Some(None));
+    }
+
+    #[test]
+    fn parses_status_agent_filter_and_rejects_invalid() {
+        for (raw, expected, expected_id) in [
+            (
+                "codex",
+                StatusAgentFilter::Codex,
+                agent_hub_core::models::AGENT_CODEX,
+            ),
+            (
+                "antigravity",
+                StatusAgentFilter::Antigravity,
+                agent_hub_core::models::AGENT_ANTIGRAVITY,
+            ),
+            (
+                "deepseek",
+                StatusAgentFilter::Deepseek,
+                agent_hub_core::models::AGENT_DEEPSEEK,
+            ),
+        ] {
+            let cli = Cli::try_parse_from(["agent-hub-cli", "status", "--agent", raw]).unwrap();
+            match cli.command {
+                Some(Command::Status(args)) => {
+                    assert_eq!(args.agent, Some(expected));
+                    assert_eq!(args.agent.unwrap().as_agent_id(), expected_id);
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
+        }
+
+        let invalid = Cli::try_parse_from(["agent-hub-cli", "status", "--agent", "unknown"]);
+        assert!(invalid.is_err());
     }
 
     #[test]

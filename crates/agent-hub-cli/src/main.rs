@@ -11,11 +11,11 @@ use agent_hub_core::config::{
 };
 use agent_hub_core::models::{AppSettings, DashboardSnapshot, UpdateSettingsPayload, WorkingSession};
 use agent_hub_core::providers;
-use chrono::Utc;
+use chrono::{SecondsFormat, Utc};
 use clap::Parser;
 use serde_json::json;
 
-use crate::cli::{Cli, Command, ConfigCommand, ConfigSetArgs, SessionsArgs};
+use crate::cli::{Cli, Command, ConfigCommand, ConfigSetArgs, SessionsArgs, StatusArgs};
 use crate::format::{render_config, render_overview, render_sessions_table, render_status, render_stop_target, Style};
 
 const OVERVIEW_SESSION_LIMIT: usize = 10;
@@ -35,7 +35,9 @@ async fn run(cli: Cli) -> Result<(), String> {
 
     match &cli.command {
         None => run_watchable(&cli, stdout_is_tty, style, ViewMode::Overview).await,
-        Some(Command::Status) => run_watchable(&cli, stdout_is_tty, style, ViewMode::Status).await,
+        Some(Command::Status(args)) => {
+            run_watchable(&cli, stdout_is_tty, style, ViewMode::Status(args.clone())).await
+        }
         Some(Command::Sessions(args)) => {
             run_watchable(&cli, stdout_is_tty, style, ViewMode::Sessions(args.clone())).await
         }
@@ -59,7 +61,7 @@ async fn run(cli: Cli) -> Result<(), String> {
 
 enum ViewMode {
     Overview,
-    Status,
+    Status(StatusArgs),
     Sessions(SessionsArgs),
 }
 
@@ -89,23 +91,38 @@ fn filter_sessions(sessions: &[WorkingSession], args: &SessionsArgs) -> Vec<Work
     }
 }
 
+fn serialize_sessions_json(
+    sessions: &[WorkingSession],
+    args: &SessionsArgs,
+    collected_at: &str,
+    pretty: bool,
+) -> Result<String, String> {
+    let filtered = filter_sessions(sessions, args);
+    let value = json!({
+        "sessions": filtered,
+        "count": filtered.len(),
+        "collectedAt": collected_at,
+    });
+
+    if pretty {
+        serde_json::to_string_pretty(&value)
+    } else {
+        serde_json::to_string(&value)
+    }
+    .map_err(|e| format!("Failed to format JSON output: {e}"))
+}
+
 fn serialize_view_json(
     snapshot: &DashboardSnapshot,
     mode: &ViewMode,
     pretty: bool,
 ) -> Result<String, String> {
-    let value = match mode {
-        ViewMode::Overview | ViewMode::Status => serde_json::to_value(snapshot)
-            .map_err(|e| format!("Failed to serialize snapshot: {e}"))?,
-        ViewMode::Sessions(args) => {
-            let filtered = filter_sessions(&snapshot.sessions, args);
-            json!({
-                "sessions": filtered,
-                "count": filtered.len(),
-                "collectedAt": snapshot.collected_at,
-            })
-        }
-    };
+    if let ViewMode::Sessions(args) = mode {
+        return serialize_sessions_json(&snapshot.sessions, args, &snapshot.collected_at, pretty);
+    }
+
+    let value = serde_json::to_value(snapshot)
+        .map_err(|e| format!("Failed to serialize snapshot: {e}"))?;
 
     if pretty {
         serde_json::to_string_pretty(&value)
@@ -119,10 +136,51 @@ fn render_view_text(snapshot: &DashboardSnapshot, mode: &ViewMode, style: Style)
     let now = Utc::now();
     match mode {
         ViewMode::Overview => render_overview(snapshot, OVERVIEW_SESSION_LIMIT, style, now),
-        ViewMode::Status => render_status(snapshot, style, now),
+        ViewMode::Status(_) => render_status(snapshot, style, now),
         ViewMode::Sessions(args) => {
             let filtered = filter_sessions(&snapshot.sessions, args);
             render_sessions_table(&filtered, style, now)
+        }
+    }
+}
+
+async fn collect_and_emit(
+    provider_cfg: &providers::ProviderConfig,
+    mode: &ViewMode,
+    force: bool,
+    json_mode: bool,
+    watch_mode: bool,
+    stdout_is_tty: bool,
+    style: Style,
+) -> Result<(), String> {
+    match mode {
+        ViewMode::Overview => {
+            let snapshot = providers::collect_snapshot(provider_cfg, force).await;
+            emit_snapshot(&snapshot, mode, json_mode, watch_mode, stdout_is_tty, style)
+        }
+        ViewMode::Status(args) => {
+            let snapshot = providers::collect_snapshot_filtered(
+                provider_cfg,
+                force,
+                args.agent.map(|a| a.as_agent_id()),
+            )
+            .await;
+            emit_snapshot(&snapshot, mode, json_mode, watch_mode, stdout_is_tty, style)
+        }
+        ViewMode::Sessions(args) => {
+            let sessions =
+                providers::collect_sessions(provider_cfg, args.agent.map(|a| a.as_agent_id()))
+                    .await;
+            let collected_at = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+            emit_sessions(
+                &sessions,
+                args,
+                &collected_at,
+                json_mode,
+                watch_mode,
+                stdout_is_tty,
+                style,
+            )
         }
     }
 }
@@ -138,8 +196,16 @@ async fn run_watchable(
     let watch_secs = resolve_watch_interval(cli.watch, &stored);
 
     let Some(interval_secs) = watch_secs else {
-        let snapshot = providers::collect_snapshot(&provider_cfg, cli.force).await;
-        emit_snapshot(&snapshot, &mode, cli.json, false, false, style)?;
+        collect_and_emit(
+            &provider_cfg,
+            &mode,
+            cli.force,
+            cli.json,
+            false,
+            false,
+            style,
+        )
+        .await?;
         return Ok(());
     };
 
@@ -155,12 +221,53 @@ async fn run_watchable(
                 let fresh_cfg = config::load_config()
                     .map(|c| c.to_provider_config())
                     .unwrap_or_else(|_| provider_cfg.clone());
-                let snapshot = providers::collect_snapshot(&fresh_cfg, cli.force).await;
-                emit_snapshot(&snapshot, &mode, cli.json, true, stdout_is_tty, style)?;
+                collect_and_emit(
+                    &fresh_cfg,
+                    &mode,
+                    cli.force,
+                    cli.json,
+                    true,
+                    stdout_is_tty,
+                    style,
+                )
+                .await?;
             }
         }
     }
 
+    Ok(())
+}
+
+fn emit_sessions(
+    sessions: &[WorkingSession],
+    args: &SessionsArgs,
+    collected_at: &str,
+    json_mode: bool,
+    watch_mode: bool,
+    stdout_is_tty: bool,
+    style: Style,
+) -> Result<(), String> {
+    let mut stdout = io::stdout().lock();
+    if json_mode {
+        // Watch + JSON emits compact single-line NDJSON (never clears screen or adds ANSI).
+        let payload = serialize_sessions_json(sessions, args, collected_at, !watch_mode)?;
+        writeln!(stdout, "{payload}").map_err(|e| format!("Failed to write stdout: {e}"))?;
+        stdout
+            .flush()
+            .map_err(|e| format!("Failed to flush stdout: {e}"))?;
+        return Ok(());
+    }
+
+    if watch_mode && stdout_is_tty {
+        write!(stdout, "\x1b[2J\x1b[H").map_err(|e| format!("Failed to clear terminal: {e}"))?;
+    }
+
+    let filtered = filter_sessions(sessions, args);
+    let rendered = render_sessions_table(&filtered, style, Utc::now());
+    write!(stdout, "{rendered}").map_err(|e| format!("Failed to write stdout: {e}"))?;
+    stdout
+        .flush()
+        .map_err(|e| format!("Failed to flush stdout: {e}"))?;
     Ok(())
 }
 
@@ -204,12 +311,15 @@ async fn run_stop(pid: u32, yes: bool, json_mode: bool, style: Style) -> Result<
         }
 
         let stored = config::load_config().unwrap_or_default();
-        let snapshot = providers::collect_snapshot(&stored.to_provider_config(), false).await;
-        let matching = snapshot.sessions.iter().find(|s| s.pid == Some(pid));
+        let sessions = providers::collect_sessions(&stored.to_provider_config(), None).await;
+        let matching = sessions.iter().find(|s| s.pid == Some(pid));
 
         let info = render_stop_target(pid, matching, style);
         eprint!("{info}");
+        #[cfg(unix)]
         eprint!("Send SIGTERM to PID {pid}? [y/N]: ");
+        #[cfg(not(unix))]
+        eprint!("Terminate PID {pid}? [y/N]: ");
         io::stderr()
             .flush()
             .map_err(|e| format!("Failed to flush stderr: {e}"))?;
@@ -247,10 +357,10 @@ async fn run_stop(pid: u32, yes: bool, json_mode: bool, style: Style) -> Result<
             .map_err(|e| format!("Failed to serialize stop result: {e}"))?;
         println!("{out}");
     } else {
-        println!(
-            "{} Sent SIGTERM to PID {pid}.",
-            style.green("Stopped:")
-        );
+        #[cfg(unix)]
+        println!("{} Sent SIGTERM to PID {pid}.", style.green("Stopped:"));
+        #[cfg(not(unix))]
+        println!("{} Terminated PID {pid}.", style.green("Stopped:"));
     }
     Ok(())
 }
@@ -439,20 +549,22 @@ mod tests {
     #[test]
     fn ndjson_watch_output_is_single_line_and_ansi_free() {
         let snap = sample_snapshot();
-        let line = serialize_view_json(&snap, &ViewMode::Status, false).unwrap();
+        let line = serialize_view_json(&snap, &ViewMode::Status(StatusArgs::default()), false)
+            .unwrap();
         assert!(!line.contains('\n'));
         assert!(!line.contains("\x1b["));
         let parsed: serde_json::Value = serde_json::from_str(&line).unwrap();
         assert_eq!(parsed["runningCount"], 1);
         assert_eq!(parsed["quotas"][0]["agentId"], "codex");
 
-        let sessions_line = serialize_view_json(
-            &snap,
-            &ViewMode::Sessions(SessionsArgs {
+        let sessions_line = serialize_sessions_json(
+            &snap.sessions,
+            &SessionsArgs {
                 running: true,
                 agent: None,
                 limit: None,
-            }),
+            },
+            &snap.collected_at,
             false,
         )
         .unwrap();
@@ -460,6 +572,7 @@ mod tests {
         let parsed_sessions: serde_json::Value = serde_json::from_str(&sessions_line).unwrap();
         assert_eq!(parsed_sessions["count"], 1);
         assert_eq!(parsed_sessions["sessions"][0]["id"], "1");
+        assert_eq!(parsed_sessions["collectedAt"], "2026-12-23T10:00:00Z");
     }
 
     #[test]
