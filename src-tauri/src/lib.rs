@@ -1,7 +1,4 @@
-pub mod actions;
-pub mod config;
-pub mod models;
-pub mod providers;
+pub use agent_hub_core::{actions, config, models, providers};
 pub mod tray;
 
 use std::sync::Arc;
