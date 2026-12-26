@@ -1,6 +1,8 @@
 //! DeepSeek API balance provider (`GET https://api.deepseek.com/user/balance`).
 
-use std::time::Duration;
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use chrono::{SecondsFormat, Utc};
 use serde::Deserialize;
@@ -8,9 +10,20 @@ use serde::Deserialize;
 use crate::models::{
     AgentQuotaSummary, ApiBalance, QuotaKind, QuotaStatus, AGENT_DEEPSEEK,
 };
+use crate::providers::cache::{self, CachedDeepSeekEntry, DEEPSEEK_CACHE_TTL_SECS};
 
 const DEEPSEEK_BALANCE_URL: &str = "https://api.deepseek.com/user/balance";
 const REQUEST_TIMEOUT_SECS: u64 = 10;
+const DEEPSEEK_CACHE_TTL: Duration = Duration::from_secs(DEEPSEEK_CACHE_TTL_SECS as u64);
+
+static DEEPSEEK_BALANCE_CACHE: Mutex<Option<CachedDeepSeekBalance>> = Mutex::new(None);
+
+#[derive(Debug, Clone)]
+struct CachedDeepSeekBalance {
+    fetched_at: Instant,
+    key_fingerprint: String,
+    summary: AgentQuotaSummary,
+}
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct DeepSeekBalanceResponse {
@@ -62,8 +75,105 @@ pub(crate) fn parse_balance_json(body: &str) -> Result<(bool, Option<ApiBalance>
     Ok((parsed.is_available, balance))
 }
 
-/// Fetch DeepSeek API balance asynchronously. Never leaks API keys in error messages or logs.
+fn check_deepseek_cache(
+    key_fingerprint: &str,
+    force_refresh: bool,
+    cache_path: &Path,
+) -> Option<AgentQuotaSummary> {
+    if force_refresh {
+        return None;
+    }
+
+    // L1 in-memory cache
+    {
+        let guard = DEEPSEEK_BALANCE_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(ref entry) = *guard {
+            if entry.key_fingerprint == key_fingerprint
+                && entry.fetched_at.elapsed() < DEEPSEEK_CACHE_TTL
+            {
+                return Some(entry.summary.clone());
+            }
+        }
+    }
+
+    // L2 disk cache
+    let now_unix = Utc::now().timestamp();
+    if let Some(disk_entry) =
+        cache::read_deepseek_if_fresh_from(cache_path, key_fingerprint, now_unix)
+    {
+        let age_secs = now_unix
+            .saturating_sub(disk_entry.fetched_at_unix_secs)
+            .max(0) as u64;
+        let fetched_at = Instant::now()
+            .checked_sub(Duration::from_secs(age_secs))
+            .unwrap_or_else(Instant::now);
+
+        let mut guard = DEEPSEEK_BALANCE_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(CachedDeepSeekBalance {
+            fetched_at,
+            key_fingerprint: key_fingerprint.to_string(),
+            summary: disk_entry.summary.clone(),
+        });
+
+        return Some(disk_entry.summary);
+    }
+
+    None
+}
+
+fn store_deepseek_cache(key_fingerprint: &str, summary: &AgentQuotaSummary, cache_path: &Path) {
+    if summary.status != QuotaStatus::Ok {
+        return;
+    }
+
+    {
+        let mut guard = DEEPSEEK_BALANCE_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(CachedDeepSeekBalance {
+            fetched_at: Instant::now(),
+            key_fingerprint: key_fingerprint.to_string(),
+            summary: summary.clone(),
+        });
+    }
+
+    let _ = cache::write_deepseek_to(
+        cache_path,
+        CachedDeepSeekEntry {
+            fetched_at_unix_secs: Utc::now().timestamp(),
+            key_fingerprint: key_fingerprint.to_string(),
+            summary: summary.clone(),
+        },
+    );
+}
+
+/// Fetch DeepSeek API balance asynchronously using L1/L2 TTL caching (60s).
+/// Backwards-compatible wrapper with `force_refresh = false`.
 pub async fn collect_deepseek(configured_key: Option<&str>) -> AgentQuotaSummary {
+    collect_deepseek_with_refresh(configured_key, false).await
+}
+
+/// Fetch DeepSeek API balance asynchronously. Never leaks API keys in error messages or logs.
+///
+/// When `force_refresh` is `false`, returns cached `QuotaStatus::Ok` results from L1 memory
+/// or disk L2 cache within the 60s TTL. Errors and timeouts are never cached.
+pub async fn collect_deepseek_with_refresh(
+    configured_key: Option<&str>,
+    force_refresh: bool,
+) -> AgentQuotaSummary {
+    let cache_path = cache::cache_file_path();
+    collect_deepseek_with_cache_path(configured_key, force_refresh, &cache_path).await
+}
+
+async fn collect_deepseek_with_cache_path(
+    configured_key: Option<&str>,
+    force_refresh: bool,
+    cache_path: &Path,
+) -> AgentQuotaSummary {
     let now = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
 
     let Some(api_key) = resolve_api_key(configured_key) else {
@@ -80,6 +190,11 @@ pub async fn collect_deepseek(configured_key: Option<&str>) -> AgentQuotaSummary
             updated_at: now,
         };
     };
+
+    let key_fp = cache::fingerprint_secret(&api_key);
+    if let Some(cached) = check_deepseek_cache(&key_fp, force_refresh, cache_path) {
+        return cached;
+    }
 
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
@@ -127,22 +242,26 @@ pub async fn collect_deepseek(configured_key: Option<&str>) -> AgentQuotaSummary
     };
 
     match parse_balance_json(&body) {
-        Ok((is_available, Some(balance))) => AgentQuotaSummary {
-            agent_id: AGENT_DEEPSEEK.to_string(),
-            display_name: "DeepSeek API".to_string(),
-            kind: QuotaKind::ApiBalance,
-            plan_name: Some("Pay-as-you-go".to_string()),
-            status: QuotaStatus::Ok,
-            status_message: if is_available {
-                None
-            } else {
-                Some("账户当前不可用或余额不足".to_string())
-            },
-            windows: Vec::new(),
-            balance: Some(balance),
-            activity: None,
-            updated_at: now,
-        },
+        Ok((is_available, Some(balance))) => {
+            let summary = AgentQuotaSummary {
+                agent_id: AGENT_DEEPSEEK.to_string(),
+                display_name: "DeepSeek API".to_string(),
+                kind: QuotaKind::ApiBalance,
+                plan_name: Some("Pay-as-you-go".to_string()),
+                status: QuotaStatus::Ok,
+                status_message: if is_available {
+                    None
+                } else {
+                    Some("账户当前不可用或余额不足".to_string())
+                },
+                windows: Vec::new(),
+                balance: Some(balance),
+                activity: None,
+                updated_at: now,
+            };
+            store_deepseek_cache(&key_fp, &summary, cache_path);
+            summary
+        }
         Ok((_is_available, None)) => AgentQuotaSummary {
             agent_id: AGENT_DEEPSEEK.to_string(),
             display_name: "DeepSeek API".to_string(),
@@ -238,5 +357,71 @@ mod tests {
         let (avail, bal) = parse_balance_json(json).expect("should parse empty balance_infos");
         assert!(!avail);
         assert!(bal.is_none());
+    }
+
+    #[test]
+    fn deepseek_l2_cache_hit_populates_l1_and_never_caches_errors() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let cache_path = std::env::temp_dir()
+            .join(format!("agent-hub-ds-cache-{nanos}"))
+            .join("quota-cache.json");
+
+        let api_key = "sk-deepseek-unit-test-l2-key";
+        let fp = cache::fingerprint_secret(api_key);
+        let ok_summary = AgentQuotaSummary {
+            agent_id: AGENT_DEEPSEEK.to_string(),
+            display_name: "DeepSeek API".to_string(),
+            kind: QuotaKind::ApiBalance,
+            plan_name: Some("Pay-as-you-go".to_string()),
+            status: QuotaStatus::Ok,
+            status_message: None,
+            windows: Vec::new(),
+            balance: Some(ApiBalance {
+                is_available: true,
+                currency: "CNY".to_string(),
+                total_balance: "99.00".to_string(),
+                topped_up_balance: "99.00".to_string(),
+                granted_balance: "0.00".to_string(),
+            }),
+            activity: None,
+            updated_at: "2026-12-23T11:59:00Z".to_string(),
+        };
+
+        // Ensure error summary is never persisted.
+        let err = error_summary("2026-12-23T12:00:00Z".to_string(), "timeout");
+        store_deepseek_cache(&fp, &err, &cache_path);
+        assert!(!cache_path.exists());
+
+        // Clear L1 and seed L2 directly.
+        {
+            let mut guard = DEEPSEEK_BALANCE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = None;
+        }
+        cache::write_deepseek_to(
+            &cache_path,
+            CachedDeepSeekEntry {
+                fetched_at_unix_secs: Utc::now().timestamp(),
+                key_fingerprint: fp.clone(),
+                summary: ok_summary.clone(),
+            },
+        )
+        .unwrap();
+
+        let hit = check_deepseek_cache(&fp, false, &cache_path).expect("L2 cache should hit");
+        assert_eq!(hit.updated_at, "2026-12-23T11:59:00Z");
+        assert_eq!(hit.balance.unwrap().total_balance, "99.00");
+
+        // Bypass on force_refresh
+        assert!(check_deepseek_cache(&fp, true, &cache_path).is_none());
+
+        // Clean up L1 and temp file
+        {
+            let mut guard = DEEPSEEK_BALANCE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = None;
+        }
+        let _ = std::fs::remove_dir_all(cache_path.parent().unwrap());
     }
 }

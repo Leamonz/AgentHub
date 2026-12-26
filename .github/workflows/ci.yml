@@ -1,0 +1,108 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+  pull_request:
+
+jobs:
+  linux-headless-cli:
+    name: Linux Headless CLI (no GUI deps)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test core and CLI crates
+        run: cargo test -p agent-hub-core -p agent-hub-cli
+
+      - name: Verify CLI has zero GUI dependencies
+        run: |
+          TREE="$(cargo tree -p agent-hub-cli)"
+          if echo "$TREE" | grep -Eiq '(^|[^a-zA-Z0-9_])(tauri|webkit|gtk|tao|wry|appindicator|gdk)'; then
+            echo "::error::Unexpected GUI dependency found in agent-hub-cli:"
+            echo "$TREE" | grep -Ei '(tauri|webkit|gtk|tao|wry|appindicator|gdk)'
+            exit 1
+          fi
+
+      - name: Build CLI release binary
+        run: cargo build -p agent-hub-cli --release
+
+  linux-desktop:
+    name: Linux Desktop
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux desktop dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libxdo-dev \
+            libssl-dev
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      - name: Frontend typecheck and build
+        run: npm ci && npm run typecheck && npm run build
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test workspace
+        run: cargo test --workspace
+
+  windows:
+    name: Windows Desktop & CLI
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      - name: Frontend typecheck and build
+        run: npm ci && npm run typecheck && npm run build
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test workspace and build CLI release
+        shell: bash
+        run: cargo test --workspace && cargo build -p agent-hub-cli --release
+
+  macos:
+    name: macOS Desktop & CLI
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      - name: Frontend typecheck and build
+        run: npm ci && npm run typecheck && npm run build
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test workspace and build CLI release
+        run: cargo test --workspace && cargo build -p agent-hub-cli --release

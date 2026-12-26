@@ -17,25 +17,33 @@ use chrono::{
 };
 use rusqlite::{types::Value, Connection, OpenFlags};
 use serde::Deserialize;
-use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 use crate::models::{
     ActivityStats, AgentQuotaSummary, QuotaKind, QuotaStatus, QuotaWindow, SessionStatus,
     WorkingSession, AGENT_ANTIGRAVITY,
 };
-use crate::providers::resolve_cli_binary;
+use crate::providers::cache::{self, CachedAntigravityEntry, ANTIGRAVITY_CACHE_TTL_SECS};
+use crate::providers::{
+    configure_hidden_window, normalize_slashes, resolve_cli_binary, ProcessSnapshot,
+};
 
 const MAX_CONVERSATIONS: usize = 60;
-const AGY_LIVE_QUOTA_TTL: Duration = Duration::from_secs(120);
+const AGY_LIVE_QUOTA_TTL: Duration = Duration::from_secs(ANTIGRAVITY_CACHE_TTL_SECS as u64);
 const AGY_CLI_TIMEOUT: Duration = Duration::from_secs(12);
 const STATUS_MSG_LIVE_AGY: &str = "实时来自官方 agy usage";
 
 static AGY_LIVE_QUOTA_CACHE: Mutex<Option<CachedAgyQuota>> = Mutex::new(None);
 
 #[derive(Debug, Clone)]
+pub(crate) struct AgyLiveQuota {
+    pub windows: Vec<QuotaWindow>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
 struct CachedAgyQuota {
     fetched_at: Instant,
-    result: Result<Vec<QuotaWindow>, AgyLiveError>,
+    result: Result<AgyLiveQuota, AgyLiveError>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,27 +114,66 @@ struct AgyUsageBucket {
     reset_time: Option<String>,
 }
 
-/// Collect Antigravity live quota (via `agy usage --json`, 120s TTL cache) plus local
+/// Collect Antigravity live quota (via `agy usage --json`, 120s L1/L2 TTL cache) plus local
 /// activity summary and working sessions synchronously (intended to run inside `spawn_blocking`).
 pub fn collect_antigravity(
     antigravity_home: &Path,
     force_refresh: bool,
 ) -> (AgentQuotaSummary, Vec<WorkingSession>) {
-    let live_quota = fetch_agy_live_quota_cached(force_refresh);
-    collect_antigravity_with_live(antigravity_home, live_quota)
+    let snapshot = ProcessSnapshot::capture();
+    collect_antigravity_with_snapshot(antigravity_home, force_refresh, &snapshot)
 }
 
+/// Collect Antigravity quota and sessions using a pre-captured `ProcessSnapshot`.
+pub(crate) fn collect_antigravity_with_snapshot(
+    antigravity_home: &Path,
+    force_refresh: bool,
+    snapshot: &ProcessSnapshot,
+) -> (AgentQuotaSummary, Vec<WorkingSession>) {
+    let cache_path = cache::cache_file_path();
+    let live_quota = fetch_agy_live_quota_cached_with_path(force_refresh, &cache_path);
+    collect_antigravity_with_live_and_snapshot(antigravity_home, live_quota, snapshot)
+}
+
+/// Collect only local Antigravity sessions (SQLite + optional hub PID) with zero `agy usage` calls.
+pub(crate) fn collect_antigravity_sessions_only(
+    antigravity_home: &Path,
+    snapshot: &ProcessSnapshot,
+) -> Vec<WorkingSession> {
+    let now = Utc::now();
+    let now_rfc3339 = format_rfc3339_utc(now);
+    let (_db_state, _activity, sessions) =
+        collect_local_antigravity_db(antigravity_home, now, &now_rfc3339, snapshot);
+    sessions
+}
+
+#[cfg(test)]
 pub(crate) fn collect_antigravity_with_live(
     antigravity_home: &Path,
     live_quota: Result<Vec<QuotaWindow>, AgyLiveError>,
 ) -> (AgentQuotaSummary, Vec<WorkingSession>) {
+    let now_rfc3339 = format_rfc3339_utc(Utc::now());
+    let wrapped = live_quota.map(|windows| AgyLiveQuota {
+        windows,
+        updated_at: now_rfc3339,
+    });
+    let snapshot = ProcessSnapshot::default();
+    collect_antigravity_with_live_and_snapshot(antigravity_home, wrapped, &snapshot)
+}
+
+pub(crate) fn collect_antigravity_with_live_and_snapshot(
+    antigravity_home: &Path,
+    live_quota: Result<AgyLiveQuota, AgyLiveError>,
+    snapshot: &ProcessSnapshot,
+) -> (AgentQuotaSummary, Vec<WorkingSession>) {
     let now = Utc::now();
     let now_rfc3339 = format_rfc3339_utc(now);
 
-    let (db_state, activity, sessions) = collect_local_antigravity_db(antigravity_home, now, &now_rfc3339);
+    let (db_state, activity, sessions) =
+        collect_local_antigravity_db(antigravity_home, now, &now_rfc3339, snapshot);
 
-    if let Ok(windows) = live_quota {
-        if !windows.is_empty() {
+    if let Ok(live) = live_quota {
+        if !live.windows.is_empty() {
             let summary = AgentQuotaSummary {
                 agent_id: AGENT_ANTIGRAVITY.to_string(),
                 display_name: "Antigravity".to_string(),
@@ -134,10 +181,10 @@ pub(crate) fn collect_antigravity_with_live(
                 plan_name: Some("Antigravity Plan".to_string()),
                 status: QuotaStatus::Ok,
                 status_message: Some(STATUS_MSG_LIVE_AGY.to_string()),
-                windows,
+                windows: live.windows,
                 balance: None,
                 activity,
-                updated_at: now_rfc3339,
+                updated_at: live.updated_at,
             };
             return (summary, sessions);
         }
@@ -201,6 +248,7 @@ fn collect_local_antigravity_db(
     antigravity_home: &Path,
     now: DateTime<Utc>,
     now_rfc3339: &str,
+    snapshot: &ProcessSnapshot,
 ) -> (LocalDbState, Option<ActivityStats>, Vec<WorkingSession>) {
     let db_path = antigravity_home.join("conversation_summaries.db");
 
@@ -225,7 +273,7 @@ fn collect_local_antigravity_db(
         }
     };
 
-    let agy_pid = find_agy_hub_pid();
+    let agy_pid = find_agy_hub_pid(snapshot);
     let today_start = start_of_local_today_utc(now);
     let seven_days_ago = now - ChronoDuration::days(7);
 
@@ -509,32 +557,112 @@ pub(crate) fn discover_agy_binary() -> Option<PathBuf> {
         candidates.push(PathBuf::from("/usr/bin/agy"));
     }
 
+    #[cfg(windows)]
+    {
+        let user_profile = std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .or_else(|| home.clone());
+        if let Some(up) = user_profile {
+            candidates.push(up.join(".gemini").join("antigravity").join("bin").join("agy.exe"));
+            candidates.push(up.join(".local").join("bin").join("agy.exe"));
+        }
+        if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA") {
+            let programs = PathBuf::from(local_appdata).join("Programs");
+            candidates.push(programs.join("Antigravity").join("agy.exe"));
+            candidates.push(programs.join("Gemini").join("agy.exe"));
+        }
+    }
+
     resolve_cli_binary("agy", &candidates)
 }
 
-fn fetch_agy_live_quota_cached(force_refresh: bool) -> Result<Vec<QuotaWindow>, AgyLiveError> {
-    if !force_refresh {
+fn check_agy_cache(force_refresh: bool, cache_path: &Path) -> Option<AgyLiveQuota> {
+    if force_refresh {
+        return None;
+    }
+
+    // L1 in-memory cache
+    {
         let guard = AGY_LIVE_QUOTA_CACHE
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Some(ref entry) = *guard {
             if entry.fetched_at.elapsed() < AGY_LIVE_QUOTA_TTL {
-                return entry.result.clone();
+                if let Ok(ref live) = entry.result {
+                    if !live.windows.is_empty() {
+                        return Some(live.clone());
+                    }
+                }
             }
         }
     }
 
-    let result = fetch_agy_live_quota();
+    // L2 disk cache
+    let now_unix = Utc::now().timestamp();
+    if let Some(disk_entry) = cache::read_antigravity_if_fresh_from(cache_path, now_unix) {
+        let live = AgyLiveQuota {
+            windows: disk_entry.windows,
+            updated_at: disk_entry.updated_at,
+        };
+        let age_secs = now_unix
+            .saturating_sub(disk_entry.fetched_at_unix_secs)
+            .max(0) as u64;
+        let fetched_at = Instant::now()
+            .checked_sub(Duration::from_secs(age_secs))
+            .unwrap_or_else(Instant::now);
 
-    let mut guard = AGY_LIVE_QUOTA_CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    *guard = Some(CachedAgyQuota {
-        fetched_at: Instant::now(),
-        result: result.clone(),
-    });
+        let mut guard = AGY_LIVE_QUOTA_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(CachedAgyQuota {
+            fetched_at,
+            result: Ok(live.clone()),
+        });
+        return Some(live);
+    }
 
-    result
+    None
+}
+
+fn fetch_agy_live_quota_cached_with_path(
+    force_refresh: bool,
+    cache_path: &Path,
+) -> Result<AgyLiveQuota, AgyLiveError> {
+    if let Some(cached) = check_agy_cache(force_refresh, cache_path) {
+        return Ok(cached);
+    }
+
+    let windows = fetch_agy_live_quota()?;
+    if windows.is_empty() {
+        return Err(AgyLiveError::Failed("no quota windows in agy output".to_string()));
+    }
+
+    let now = Utc::now();
+    let live = AgyLiveQuota {
+        windows: windows.clone(),
+        updated_at: format_rfc3339_utc(now),
+    };
+
+    {
+        let mut guard = AGY_LIVE_QUOTA_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(CachedAgyQuota {
+            fetched_at: Instant::now(),
+            result: Ok(live.clone()),
+        });
+    }
+
+    let _ = cache::write_antigravity_to(
+        cache_path,
+        CachedAntigravityEntry {
+            fetched_at_unix_secs: now.timestamp(),
+            windows,
+            updated_at: live.updated_at.clone(),
+        },
+    );
+
+    Ok(live)
 }
 
 fn fetch_agy_live_quota() -> Result<Vec<QuotaWindow>, AgyLiveError> {
@@ -542,11 +670,14 @@ fn fetch_agy_live_quota() -> Result<Vec<QuotaWindow>, AgyLiveError> {
         return Err(AgyLiveError::BinaryNotFound);
     };
 
-    let mut child = Command::new(&agy_bin)
-        .args(["usage", "--json"])
+    let mut cmd = Command::new(&agy_bin);
+    cmd.args(["usage", "--json"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    configure_hidden_window(&mut cmd);
+
+    let mut child = cmd
         .spawn()
         .map_err(|e| AgyLiveError::Failed(format!("spawn failed: {e}")))?;
 
@@ -938,31 +1069,19 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn find_agy_hub_pid() -> Option<u32> {
-    let mut sys = System::new();
-    sys.refresh_processes_specifics(
-        ProcessesToUpdate::All,
-        true,
-        ProcessRefreshKind::nothing()
-            .with_cmd(UpdateKind::Always)
-            .with_exe(UpdateKind::Always),
-    );
-
-    let self_pid = std::process::id();
-    for (pid, proc_info) in sys.processes() {
-        let pid_u32 = pid.as_u32();
-        if pid_u32 == self_pid || pid_u32 <= 1 {
-            continue;
-        }
-        let name = proc_info.name().to_string_lossy().to_ascii_lowercase();
-        let exe_base = proc_info
-            .exe()
-            .and_then(|p| p.file_name())
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if name == "agy" || exe_base == "agy" {
-            return Some(pid_u32);
+fn find_agy_hub_pid(snapshot: &ProcessSnapshot) -> Option<u32> {
+    for proc_info in &snapshot.processes {
+        let name = proc_info.name.to_ascii_lowercase();
+        let exe_norm = normalize_slashes(
+            &proc_info
+                .exe
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase(),
+        );
+        let exe_base = exe_norm.rsplit('/').next().unwrap_or("");
+        if matches!(name.as_str(), "agy" | "agy.exe") || matches!(exe_base, "agy" | "agy.exe") {
+            return Some(proc_info.pid);
         }
     }
     None
@@ -1309,7 +1428,38 @@ mod tests {
     }
 
     #[test]
+    fn find_agy_hub_pid_matches_unix_and_windows_binaries() {
+        use crate::providers::ProcessInfo;
+        let snap = ProcessSnapshot {
+            processes: vec![
+                ProcessInfo {
+                    pid: 42,
+                    name: "other.exe".into(),
+                    exe: Some(r"C:\Windows\System32\other.exe".into()),
+                    cmd: vec![],
+                    cwd: None,
+                },
+                ProcessInfo {
+                    pid: 777,
+                    name: "agy.exe".into(),
+                    exe: Some(r"C:\Users\dev\.gemini\antigravity\bin\agy.exe".into()),
+                    cmd: vec![],
+                    cwd: None,
+                },
+            ],
+        };
+        assert_eq!(find_agy_hub_pid(&snap), Some(777));
+    }
+
+    #[test]
     fn agy_ttl_cache_returns_fresh_entry_without_refetching() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("agent_hub_agy_cache_{nanos}"));
+        let cache_path = dir.join("quota-cache.json");
+
         let cached_windows = vec![QuotaWindow {
             label: "Gemini · 5h 窗口".into(),
             used_percent: 7.0,
@@ -1317,26 +1467,54 @@ mod tests {
             resets_at: Some("2026-12-22T08:19:40Z".into()),
         }];
 
+        // 1. L1 cache hit
         {
             let mut guard = AGY_LIVE_QUOTA_CACHE
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             *guard = Some(CachedAgyQuota {
                 fetched_at: Instant::now(),
-                result: Ok(cached_windows),
+                result: Ok(AgyLiveQuota {
+                    windows: cached_windows.clone(),
+                    updated_at: "2026-12-22T08:00:00Z".into(),
+                }),
             });
         }
 
-        let hit = fetch_agy_live_quota_cached(false).expect("should hit warm agy TTL cache");
-        assert_eq!(hit.len(), 1);
-        assert_eq!(hit[0].label, "Gemini · 5h 窗口");
-        assert!((hit[0].used_percent - 7.0).abs() < 1e-6);
+        let hit = fetch_agy_live_quota_cached_with_path(false, &cache_path)
+            .expect("should hit warm agy L1 TTL cache");
+        assert_eq!(hit.windows.len(), 1);
+        assert_eq!(hit.windows[0].label, "Gemini · 5h 窗口");
+        assert_eq!(hit.updated_at, "2026-12-22T08:00:00Z");
+        assert!((hit.windows[0].used_percent - 7.0).abs() < 1e-6);
 
-        // Clean up global cache state after test
+        // 2. Clear L1 and verify L2 disk cache hit populates L1 and preserves updated_at
+        {
+            let mut guard = AGY_LIVE_QUOTA_CACHE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *guard = None;
+        }
+        cache::write_antigravity_to(
+            &cache_path,
+            CachedAntigravityEntry {
+                fetched_at_unix_secs: Utc::now().timestamp(),
+                windows: cached_windows,
+                updated_at: "2026-12-22T07:55:00Z".into(),
+            },
+        )
+        .unwrap();
+
+        let l2_hit = check_agy_cache(false, &cache_path).expect("should hit fresh agy L2 cache");
+        assert_eq!(l2_hit.updated_at, "2026-12-22T07:55:00Z");
+        assert!(check_agy_cache(true, &cache_path).is_none());
+
+        // Clean up global cache state and temp dir after test
         let mut guard = AGY_LIVE_QUOTA_CACHE
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         *guard = None;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

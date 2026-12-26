@@ -15,18 +15,20 @@ use std::time::{Duration, Instant, SystemTime};
 use chrono::{DateTime, Duration as ChronoDuration, Local, SecondsFormat, TimeZone, Utc};
 use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
-use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use walkdir::WalkDir;
 
 use crate::models::{
     ActivityStats, AgentQuotaSummary, QuotaKind, QuotaStatus, QuotaWindow, SessionStatus,
     WorkingSession, AGENT_CODEX,
 };
-use crate::providers::resolve_cli_binary;
+use crate::providers::cache::{self, CachedCodexEntry, CODEX_CACHE_TTL_SECS};
+use crate::providers::{
+    configure_hidden_window, normalize_slashes, resolve_cli_binary, ProcessSnapshot,
+};
 
 const MAX_THREADS: usize = 60;
 const MAX_RATE_LIMIT_FILES: usize = 20;
-const CODEX_LIVE_QUOTA_TTL: Duration = Duration::from_secs(120);
+const CODEX_LIVE_QUOTA_TTL: Duration = Duration::from_secs(CODEX_CACHE_TTL_SECS as u64);
 const CODEX_RPC_TIMEOUT: Duration = Duration::from_secs(6);
 const STATUS_MSG_LIVE_CODEX: &str = "实时来自官方 codex app-server";
 
@@ -115,20 +117,57 @@ struct ThreadAggregate {
 /// Collect Codex quota summary and working sessions synchronously (run inside `spawn_blocking`).
 ///
 /// Primary quota source is live official `codex app-server --stdio` JSON-RPC (cached for 120s
-/// unless `force_refresh` is `true`). Falls back to scanning `<codex_home>/sessions/` rollouts
-/// with expired-window filtering.
+/// in L1 memory + disk L2 unless `force_refresh` is `true`). Falls back to scanning
+/// `<codex_home>/sessions/` rollouts with expired-window filtering.
 pub fn collect_codex(
     codex_home: &Path,
     force_refresh: bool,
 ) -> (AgentQuotaSummary, Vec<WorkingSession>) {
-    let live_result = fetch_codex_live_rate_limits_cached(codex_home, force_refresh);
-    collect_codex_with_live(codex_home, Utc::now(), live_result)
+    let snapshot = ProcessSnapshot::capture();
+    collect_codex_with_snapshot(codex_home, force_refresh, &snapshot)
 }
 
+/// Collect Codex quota summary and working sessions using a pre-captured `ProcessSnapshot`.
+pub(crate) fn collect_codex_with_snapshot(
+    codex_home: &Path,
+    force_refresh: bool,
+    snapshot: &ProcessSnapshot,
+) -> (AgentQuotaSummary, Vec<WorkingSession>) {
+    let cache_path = cache::cache_file_path();
+    let live_result =
+        fetch_codex_live_rate_limits_cached_with_path(codex_home, force_refresh, &cache_path);
+    collect_codex_with_live_and_snapshot(codex_home, Utc::now(), live_result, snapshot)
+}
+
+/// Collect only local Codex sessions (SQLite + live CLI workers) with zero quota CLI calls.
+pub(crate) fn collect_codex_sessions_only(
+    codex_home: &Path,
+    snapshot: &ProcessSnapshot,
+) -> Vec<WorkingSession> {
+    let now = Utc::now();
+    let now_rfc3339 = format_rfc3339_utc(now);
+    let db_path = codex_home.join("state_5.sqlite");
+    let (mut sessions, _db_agg) = read_threads_from_db(&db_path, now);
+    let live_procs = discover_live_codex_processes(snapshot);
+    apply_live_processes(&mut sessions, live_procs, &now_rfc3339);
+    sessions
+}
+
+#[cfg(test)]
 pub(crate) fn collect_codex_with_live(
     codex_home: &Path,
     now: DateTime<Utc>,
     live_result: Result<ParsedRateLimits, CodexLiveError>,
+) -> (AgentQuotaSummary, Vec<WorkingSession>) {
+    let snapshot = ProcessSnapshot::default();
+    collect_codex_with_live_and_snapshot(codex_home, now, live_result, &snapshot)
+}
+
+pub(crate) fn collect_codex_with_live_and_snapshot(
+    codex_home: &Path,
+    now: DateTime<Utc>,
+    live_result: Result<ParsedRateLimits, CodexLiveError>,
+    snapshot: &ProcessSnapshot,
 ) -> (AgentQuotaSummary, Vec<WorkingSession>) {
     let now_rfc3339 = format_rfc3339_utc(now);
 
@@ -136,7 +175,7 @@ pub(crate) fn collect_codex_with_live(
     let (mut sessions, db_agg) = read_threads_from_db(&db_path, now);
 
     // Scan live codex CLI processes and attach/synthesize running sessions.
-    let live_procs = discover_live_codex_processes();
+    let live_procs = discover_live_codex_processes(snapshot);
     apply_live_processes(&mut sessions, live_procs, &now_rfc3339);
 
     let running_sessions = sessions
@@ -284,34 +323,126 @@ pub(crate) fn discover_codex_binary() -> Option<PathBuf> {
         }
     }
 
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            let p = PathBuf::from(appdata).join("npm");
+            candidates.push(p.join("codex.exe"));
+            candidates.push(p.join("codex.cmd"));
+        }
+        let user_profile = std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .or_else(|| home.clone());
+        if let Some(up) = user_profile {
+            candidates.push(up.join(".local").join("bin").join("codex.exe"));
+            candidates.push(up.join(".cargo").join("bin").join("codex.exe"));
+        }
+        if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA") {
+            candidates.push(
+                PathBuf::from(local_appdata)
+                    .join("Programs")
+                    .join("codex")
+                    .join("codex.exe"),
+            );
+        }
+    }
+
     resolve_cli_binary("codex", &candidates)
 }
 
-fn fetch_codex_live_rate_limits_cached(
+fn check_codex_cache(
     codex_home: &Path,
     force_refresh: bool,
-) -> Result<ParsedRateLimits, CodexLiveError> {
-    if !force_refresh {
+    cache_path: &Path,
+) -> Option<ParsedRateLimits> {
+    if force_refresh {
+        return None;
+    }
+
+    // L1 in-memory cache
+    {
         let guard = CODEX_LIVE_QUOTA_CACHE
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Some(ref entry) = *guard {
             if entry.codex_home == codex_home && entry.fetched_at.elapsed() < CODEX_LIVE_QUOTA_TTL {
-                return entry.result.clone();
+                if let Ok(ref rl) = entry.result {
+                    if !rl.windows.is_empty() {
+                        return Some(rl.clone());
+                    }
+                }
             }
         }
     }
 
+    // L2 disk cache
+    let codex_home_str = codex_home.to_string_lossy();
+    let now_unix = Utc::now().timestamp();
+    if let Some(disk_entry) =
+        cache::read_codex_if_fresh_from(cache_path, &codex_home_str, now_unix)
+    {
+        let rl = ParsedRateLimits {
+            plan_name: disk_entry.plan_name,
+            windows: disk_entry.windows,
+            updated_at: disk_entry.updated_at,
+        };
+        let age_secs = now_unix
+            .saturating_sub(disk_entry.fetched_at_unix_secs)
+            .max(0) as u64;
+        let fetched_at = Instant::now()
+            .checked_sub(Duration::from_secs(age_secs))
+            .unwrap_or_else(Instant::now);
+
+        let mut guard = CODEX_LIVE_QUOTA_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(CachedCodexQuota {
+            fetched_at,
+            codex_home: codex_home.to_path_buf(),
+            result: Ok(rl.clone()),
+        });
+        return Some(rl);
+    }
+
+    None
+}
+
+fn fetch_codex_live_rate_limits_cached_with_path(
+    codex_home: &Path,
+    force_refresh: bool,
+    cache_path: &Path,
+) -> Result<ParsedRateLimits, CodexLiveError> {
+    if let Some(cached) = check_codex_cache(codex_home, force_refresh, cache_path) {
+        return Ok(cached);
+    }
+
     let result = fetch_codex_live_rate_limits(codex_home);
 
-    let mut guard = CODEX_LIVE_QUOTA_CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    *guard = Some(CachedCodexQuota {
-        fetched_at: Instant::now(),
-        codex_home: codex_home.to_path_buf(),
-        result: result.clone(),
-    });
+    // Only cache successful non-empty quota responses in L1 and L2.
+    if let Ok(ref rl) = result {
+        if !rl.windows.is_empty() {
+            {
+                let mut guard = CODEX_LIVE_QUOTA_CACHE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                *guard = Some(CachedCodexQuota {
+                    fetched_at: Instant::now(),
+                    codex_home: codex_home.to_path_buf(),
+                    result: Ok(rl.clone()),
+                });
+            }
+            let _ = cache::write_codex_to(
+                cache_path,
+                CachedCodexEntry {
+                    fetched_at_unix_secs: Utc::now().timestamp(),
+                    codex_home: codex_home.to_string_lossy().into_owned(),
+                    plan_name: rl.plan_name.clone(),
+                    windows: rl.windows.clone(),
+                    updated_at: rl.updated_at.clone(),
+                },
+            );
+        }
+    }
 
     result
 }
@@ -326,6 +457,7 @@ fn fetch_codex_live_rate_limits(codex_home: &Path) -> Result<ParsedRateLimits, C
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    configure_hidden_window(&mut cmd);
     if codex_home.exists() {
         cmd.env("CODEX_HOME", codex_home);
     }
@@ -948,50 +1080,19 @@ pub(crate) fn prettify_plan_type(raw: &str) -> String {
     }
 }
 
-fn discover_live_codex_processes() -> Vec<LiveCodexProcess> {
-    let mut sys = System::new();
-    sys.refresh_processes_specifics(
-        ProcessesToUpdate::All,
-        true,
-        ProcessRefreshKind::nothing()
-            .with_cmd(UpdateKind::Always)
-            .with_exe(UpdateKind::Always)
-            .with_cwd(UpdateKind::Always),
-    );
-
-    let self_pid = std::process::id();
+fn discover_live_codex_processes(snapshot: &ProcessSnapshot) -> Vec<LiveCodexProcess> {
     let mut results = Vec::new();
 
-    for (pid, proc_info) in sys.processes() {
-        let pid_u32 = pid.as_u32();
-        if pid_u32 == self_pid || pid_u32 <= 1 {
-            continue;
-        }
-
-        let name = proc_info.name().to_string_lossy().into_owned();
-        let exe = proc_info
-            .exe()
-            .map(|p| p.to_string_lossy().into_owned());
-        let cmd: Vec<String> = proc_info
-            .cmd()
-            .iter()
-            .map(|s| s.to_string_lossy().into_owned())
-            .collect();
-
+    for proc_info in &snapshot.processes {
         let Some((title, is_background_server)) =
-            classify_codex_process(&name, exe.as_deref(), &cmd)
+            classify_codex_process(&proc_info.name, proc_info.exe.as_deref(), &proc_info.cmd)
         else {
             continue;
         };
 
-        let cwd = proc_info
-            .cwd()
-            .map(|p| p.to_string_lossy().into_owned())
-            .filter(|s| !s.trim().is_empty());
-
         results.push(LiveCodexProcess {
-            pid: pid_u32,
-            cwd,
+            pid: proc_info.pid,
+            cwd: proc_info.cwd.clone(),
             title,
             is_background_server,
         });
@@ -1008,13 +1109,33 @@ pub(crate) fn classify_codex_process(
     cmd: &[String],
 ) -> Option<(String, bool)> {
     let name_lower = name.to_ascii_lowercase();
-    let exe_lower = exe.unwrap_or("").to_ascii_lowercase();
-    let cmd0_lower = cmd.first().map(|s| s.to_ascii_lowercase()).unwrap_or_default();
-    let full_cmd_lower = cmd.join(" ").to_ascii_lowercase();
+    let exe_lower = normalize_slashes(&exe.unwrap_or("").to_ascii_lowercase());
+    let cmd0_lower = normalize_slashes(
+        &cmd.first()
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default(),
+    );
+    let full_cmd_lower = normalize_slashes(&cmd.join(" ").to_ascii_lowercase());
 
     // Never treat shells, ssh wrappers, grep, or our own app as a Codex worker.
     const IGNORED_BINARIES: &[&str] = &[
-        "sh", "zsh", "bash", "fish", "ssh", "grep", "rg", "ps", "python", "python3", "agent-hub",
+        "sh",
+        "zsh",
+        "bash",
+        "fish",
+        "ssh",
+        "grep",
+        "rg",
+        "ps",
+        "python",
+        "python3",
+        "cmd.exe",
+        "powershell.exe",
+        "pwsh.exe",
+        "agent-hub",
+        "agent-hub.exe",
+        "agent-hub-cli",
+        "agent-hub-cli.exe",
     ];
     if IGNORED_BINARIES.contains(&name_lower.as_str()) {
         return None;
@@ -1051,18 +1172,13 @@ pub(crate) fn classify_codex_process(
         }
     }
 
-    let exe_basename = Path::new(&exe_lower)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("");
-    let cmd0_basename = Path::new(&cmd0_lower)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("");
+    let exe_basename = exe_lower.rsplit('/').next().unwrap_or("");
+    let cmd0_basename = cmd0_lower.rsplit('/').next().unwrap_or("");
 
-    let is_codex_bin = matches!(name_lower.as_str(), "codex" | "codex-cli")
-        || matches!(exe_basename, "codex" | "codex-cli" | "codex.exe")
-        || matches!(cmd0_basename, "codex" | "codex-cli" | "codex.exe")
+    let is_codex_name = |b: &str| matches!(b, "codex" | "codex-cli" | "codex.exe" | "codex-cli.exe" | "codex.cmd");
+    let is_codex_bin = is_codex_name(&name_lower)
+        || is_codex_name(exe_basename)
+        || is_codex_name(cmd0_basename)
         || exe_lower.contains("/codex-cli/")
         || cmd0_lower.contains("/codex-cli/");
 
@@ -1162,11 +1278,11 @@ fn apply_live_processes(
 }
 
 fn normalize_path_str(p: &str) -> String {
-    let trimmed = p.trim();
-    if trimmed == "/" {
+    let normalized = normalize_slashes(p.trim());
+    if normalized == "/" {
         return "/".to_string();
     }
-    trimmed.trim_end_matches('/').to_string()
+    normalized.trim_end_matches('/').to_string()
 }
 
 fn is_generic_cwd(norm: &str) -> bool {
@@ -2019,7 +2135,50 @@ mod tests {
     }
 
     #[test]
+    fn classifies_windows_codex_paths_and_ignores_shells() {
+        assert_eq!(
+            classify_codex_process(
+                "codex.exe",
+                Some(r"C:\Users\dev\AppData\Roaming\npm\codex.exe"),
+                &[r"C:\Users\dev\AppData\Roaming\npm\codex.exe".into(), "--full-auto".into()],
+            ),
+            Some(("Codex CLI Session".to_string(), false))
+        );
+        assert_eq!(
+            classify_codex_process(
+                "codex-cli.exe",
+                Some(r"C:\Users\dev\.local\bin\codex-cli.exe"),
+                &[],
+            ),
+            Some(("Codex CLI Session".to_string(), false))
+        );
+        assert_eq!(
+            classify_codex_process(
+                "codex.cmd",
+                Some(r"C:\Users\dev\AppData\Roaming\npm\codex.cmd"),
+                &[],
+            ),
+            Some(("Codex CLI Session".to_string(), false))
+        );
+        // Embedded VS Code extension on Windows with backslashes -> background server
+        assert_eq!(
+            classify_codex_process(
+                "codex.exe",
+                Some(r"C:\Users\dev\.vscode\extensions\openai.chatgpt-1.0\bin\codex.exe"),
+                &[r"C:\Users\dev\.vscode\extensions\openai.chatgpt-1.0\bin\codex.exe".into()],
+            ),
+            Some(("Codex CLI Session".to_string(), true))
+        );
+        // Shells & Agent Hub executables ignored
+        for ignored in ["cmd.exe", "powershell.exe", "pwsh.exe", "agent-hub.exe", "agent-hub-cli.exe"] {
+            assert_eq!(classify_codex_process(ignored, None, &[]), None);
+        }
+    }
+
+    #[test]
     fn ttl_cache_returns_fresh_entry_without_refetching() {
+        let dir = temp_dir("codex_cache_test");
+        let cache_path = dir.join("quota-cache.json");
         let fake_home = PathBuf::from("/tmp/agent_hub_codex_cache_unit_test_home");
         let cached_rl = ParsedRateLimits {
             plan_name: Some("Business Pro Lite".into()),
@@ -2032,6 +2191,7 @@ mod tests {
             updated_at: Some("2026-12-22T04:30:00Z".into()),
         };
 
+        // 1. L1 cache hit
         {
             let mut guard = CODEX_LIVE_QUOTA_CACHE
                 .lock()
@@ -2039,20 +2199,46 @@ mod tests {
             *guard = Some(CachedCodexQuota {
                 fetched_at: Instant::now(),
                 codex_home: fake_home.clone(),
-                result: Ok(cached_rl),
+                result: Ok(cached_rl.clone()),
             });
         }
 
-        let hit = fetch_codex_live_rate_limits_cached(&fake_home, false)
-            .expect("should hit warm TTL cache");
+        let hit = fetch_codex_live_rate_limits_cached_with_path(&fake_home, false, &cache_path)
+            .expect("should hit warm L1 TTL cache");
         assert_eq!(hit.plan_name.as_deref(), Some("Business Pro Lite"));
         assert_eq!(hit.windows.len(), 1);
         assert!((hit.windows[0].used_percent - 47.0).abs() < 1e-6);
 
-        // Clean up global cache state after test
+        // 2. Clear L1 and verify L2 disk cache hit populates L1 and preserves updated_at
+        {
+            let mut guard = CODEX_LIVE_QUOTA_CACHE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *guard = None;
+        }
+        cache::write_codex_to(
+            &cache_path,
+            CachedCodexEntry {
+                fetched_at_unix_secs: Utc::now().timestamp(),
+                codex_home: fake_home.to_string_lossy().into_owned(),
+                plan_name: Some("Pro".into()),
+                windows: cached_rl.windows.clone(),
+                updated_at: Some("2026-12-22T04:15:00Z".into()),
+            },
+        )
+        .unwrap();
+
+        let l2_hit = check_codex_cache(&fake_home, false, &cache_path)
+            .expect("should hit fresh L2 disk cache");
+        assert_eq!(l2_hit.plan_name.as_deref(), Some("Pro"));
+        assert_eq!(l2_hit.updated_at.as_deref(), Some("2026-12-22T04:15:00Z"));
+        assert!(check_codex_cache(&fake_home, true, &cache_path).is_none());
+
+        // Clean up global cache state and temp dir after test
         let mut guard = CODEX_LIVE_QUOTA_CACHE
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         *guard = None;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

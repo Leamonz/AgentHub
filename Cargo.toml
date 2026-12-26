@@ -1,0 +1,7 @@
+[workspace]
+members = [
+    "crates/agent-hub-core",
+    "crates/agent-hub-cli",
+    "src-tauri",
+]
+resolver = "2"

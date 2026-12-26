@@ -7,6 +7,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -223,99 +224,145 @@ pub fn load_config_from(path: &Path) -> Result<StoredConfig, String> {
     Ok(cfg)
 }
 
-pub fn save_config_to(path: &Path, cfg: &StoredConfig) -> Result<(), String> {
-    let mut normalized = cfg.clone();
-    normalized.normalize();
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-    let parent = path
-        .parent()
-        .ok_or_else(|| format!("Invalid config path without parent: {}", path.display()))?;
+/// Atomically persist raw bytes to `path` with optional restrictive Unix permissions (`0o700` dir, `0o600` file).
+///
+/// On Windows, uses a backup-swap pattern because `fs::rename` fails when the destination exists.
+pub(crate) fn atomic_write_bytes(
+    path: &Path,
+    bytes: &[u8],
+    restrictive_unix_perms: bool,
+) -> Result<(), String> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        Some(_) => Path::new("."),
+        None => {
+            return Err(format!(
+                "Invalid path without parent directory: {}",
+                path.display()
+            ))
+        }
+    };
 
     fs::create_dir_all(parent)
-        .map_err(|e| format!("Failed to create config directory {}: {e}", parent.display()))?;
+        .map_err(|e| format!("Failed to create directory {}: {e}", parent.display()))?;
 
     #[cfg(unix)]
-    {
+    if restrictive_unix_perms {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).map_err(|e| {
             format!(
-                "Failed to set permissions on config directory {}: {e}",
+                "Failed to set permissions on directory {}: {e}",
                 parent.display()
             )
         })?;
     }
 
-    let serialized = serde_json::to_string_pretty(&normalized)
-        .map_err(|e| format!("Failed to serialize config: {e}"))?;
-
-    let tmp_name = format!(
-        ".{}.tmp.{}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("config.json"),
-        std::process::id()
-    );
-    let tmp_path = parent.join(tmp_name);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}.{seq}"));
 
     {
         let mut opts = fs::OpenOptions::new();
         opts.write(true).create(true).truncate(true);
 
         #[cfg(unix)]
-        {
+        if restrictive_unix_perms {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
 
         let mut file = opts.open(&tmp_path).map_err(|e| {
             format!(
-                "Failed to create temporary config file {}: {e}",
+                "Failed to create temporary file {}: {e}",
                 tmp_path.display()
             )
         })?;
 
-        file.write_all(serialized.as_bytes()).map_err(|e| {
-            format!(
-                "Failed to write temporary config file {}: {e}",
+        if let Err(e) = file.write_all(bytes) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "Failed to write temporary file {}: {e}",
                 tmp_path.display()
-            )
-        })?;
-        file.sync_all().map_err(|e| {
-            format!(
-                "Failed to sync temporary config file {}: {e}",
+            ));
+        }
+        if let Err(e) = file.sync_all() {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "Failed to sync temporary file {}: {e}",
                 tmp_path.display()
-            )
-        })?;
+            ));
+        }
     }
 
     #[cfg(unix)]
-    {
+    if restrictive_unix_perms {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)).map_err(|e| {
-            format!(
-                "Failed to set permissions on temporary config file {}: {e}",
+        if let Err(e) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "Failed to set permissions on temporary file {}: {e}",
                 tmp_path.display()
-            )
+            ));
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        if path.exists() {
+            let bak_path = parent.join(format!(".{file_name}.bak.{pid}.{seq}"));
+            let _ = fs::remove_file(&bak_path);
+            if let Err(e) = fs::rename(path, &bak_path) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!(
+                    "Failed to back up existing file {}: {e}",
+                    path.display()
+                ));
+            }
+            if let Err(e) = fs::rename(&tmp_path, path) {
+                let _ = fs::rename(&bak_path, path);
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!("Failed to persist file {}: {e}", path.display()));
+            }
+            let _ = fs::remove_file(&bak_path);
+        } else if let Err(e) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("Failed to persist file {}: {e}", path.display()));
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        fs::rename(&tmp_path, path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            format!("Failed to persist file {}: {e}", path.display())
         })?;
     }
 
-    fs::rename(&tmp_path, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
-        format!("Failed to persist config file {}: {e}", path.display())
-    })?;
-
     #[cfg(unix)]
-    {
+    if restrictive_unix_perms {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|e| {
-            format!(
-                "Failed to set permissions on config file {}: {e}",
-                path.display()
-            )
+            format!("Failed to set permissions on file {}: {e}", path.display())
         })?;
     }
 
     Ok(())
+}
+
+pub fn save_config_to(path: &Path, cfg: &StoredConfig) -> Result<(), String> {
+    let mut normalized = cfg.clone();
+    normalized.normalize();
+
+    let serialized = serde_json::to_string_pretty(&normalized)
+        .map_err(|e| format!("Failed to serialize config: {e}"))?;
+
+    atomic_write_bytes(path, serialized.as_bytes(), true)
 }
 
 #[cfg(test)]
@@ -463,6 +510,46 @@ mod tests {
         save_config_to(&file, &cfg).expect("save_config_to should succeed");
         let loaded = load_config_from(&file).expect("load_config_from should succeed");
         assert_eq!(loaded, cfg);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            let file_mode = fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(file_mode, 0o600);
+        }
+
+        let _ = fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn atomic_write_bytes_overwrites_existing_file_and_sets_unix_perms() {
+        let unique = format!(
+            "agent-hub-atomic-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique).join("nested");
+        let file = dir.join("data.json");
+
+        atomic_write_bytes(&file, br#"{"v":1}"#, true).expect("initial write should succeed");
+        assert_eq!(fs::read(&file).unwrap(), br#"{"v":1}"#);
+
+        atomic_write_bytes(&file, br#"{"v":2,"extra":true}"#, true)
+            .expect("overwrite should succeed");
+        assert_eq!(fs::read(&file).unwrap(), br#"{"v":2,"extra":true}"#);
+
+        // No leftover temp or backup files.
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["data.json".to_string()]);
 
         #[cfg(unix)]
         {
