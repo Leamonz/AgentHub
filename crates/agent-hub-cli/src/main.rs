@@ -577,7 +577,7 @@ mod tests {
 
     #[test]
     fn config_json_never_contains_raw_deepseek_api_key() {
-        let raw_key = "";
+        let raw_key = "sk-test-secret-4321";
         let cfg = StoredConfig {
             deepseek_api_key: Some(raw_key.to_string()),
             refresh_interval_secs: 15,

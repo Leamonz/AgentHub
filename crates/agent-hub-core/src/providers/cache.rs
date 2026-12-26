@@ -227,7 +227,7 @@ mod tests {
 
     #[test]
     fn fingerprint_secret_is_deterministic_trimmed_and_hides_raw_key() {
-        let raw_key = "";
+        let raw_key = "sk-test-super-secret-12345678";
         let fp1 = fingerprint_secret(raw_key);
         let fp2 = fingerprint_secret(&format!("  {raw_key}  "));
         let fp3 = fingerprint_secret("sk-different-key");
@@ -246,7 +246,7 @@ mod tests {
     fn roundtrips_cache_and_enforces_ttl_and_no_raw_keys() {
         let path = temp_cache_path("roundtrip");
         let now = 1_800_000_000_i64;
-        let raw_key = "";
+        let raw_key = "sk-test-cache-12345678";
         let fp = fingerprint_secret(raw_key);
 
         let codex_entry = CachedCodexEntry {
